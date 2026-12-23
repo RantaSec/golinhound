@@ -936,3 +936,53 @@ func FuzzParseKCMSecretsDB(f *testing.F) {
 		_, _ = parseKCMSecretsDB(data)
 	})
 }
+
+func TestEmitKCMTicketCacheTicketHash(t *testing.T) {
+	setTestFSGuard(t, false, []mountEntry{{mountPoint: "/", fsType: "ext4"}})
+	tmp := t.TempDir()
+	now := time.Unix(1700000000, 0)
+	tNow := uint32(now.Unix())
+
+	credBlob := buildCCacheCred(0x0504, testCCacheCredSpec{
+		client:    buildCCachePrinc(1, "MITTEST.LOCAL", "alice"),
+		server:    buildCCachePrinc(2, "MITTEST.LOCAL", "krbtgt", "MITTEST.LOCAL"),
+		enctype:   18,
+		key:       make([]byte, 32),
+		authTime:  tNow - 3600,
+		startTime: tNow - 3600,
+		endTime:   tNow + 3600,
+		renewTill: tNow + 86400,
+		ticket:    mitKinitV4TGTTicketDER,
+	})
+	cc := buildKCMBinaryCCache(0, true, "MITTEST.LOCAL", []string{"alice"}, [][]byte{credBlob})
+
+	raw := buildTDB(binary.LittleEndian, []testTDBEntry{{
+		key:  []byte("DN=CN=11111111-1111-1111-1111-111111111111-1000,CN=CCACHE,CN=1000,CN=PERSISTENT,CN=KCM\x00"),
+		data: buildLDBRecordV1("cn=11111111-1111-1111-1111-111111111111-1000,cn=ccache,cn=1000,cn=persistent,cn=kcm", []testLDBAttr{{name: "secret", vals: [][]byte{cc}}}),
+	}})
+	dbPath := filepath.Join(tmp, "secrets.ldb")
+	if err := os.WriteFile(dbPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	h := &Host{
+		uniqueId: "host1",
+		FQDN:     "host1.local",
+		Users: map[string]*User{
+			"1000": {UserName: "alice", UID: "1000", HomeDir: "/home/alice", Shell: "/bin/bash"},
+		},
+		referencedUsers: make(map[string]struct{}),
+	}
+	b := opengraph.NewGraphBuilder()
+	if err := emitKCMTicketCache(context.Background(), h, b, dbPath, now, false); err != nil {
+		t.Fatalf("emitKCMTicketCache(): %v", err)
+	}
+
+	edges := unmarshalTestEdges(t, b)
+	if len(edges) != 1 || edges[0].Kind != "GLH_HasTGT" {
+		t.Fatalf("unexpected edges: %+v", edges)
+	}
+	if gotHash := edges[0].Properties["TicketHash"]; gotHash != mitKinitV4TGTTicketHash {
+		t.Fatalf("KCM HasTGT TicketHash = %v, want %q", gotHash, mitKinitV4TGTTicketHash)
+	}
+}

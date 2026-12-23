@@ -3,6 +3,8 @@ package collect
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"math"
@@ -14,6 +16,8 @@ import (
 	"time"
 
 	"github.com/RantaSec/golinhound/internal/opengraph"
+	"golang.org/x/crypto/cryptobyte"
+	"golang.org/x/crypto/cryptobyte/asn1"
 )
 
 // Tests in this file are ported from official MIT Kerberos (github.com/krb5/krb5,
@@ -1471,8 +1475,316 @@ func FuzzParseCCache(f *testing.F) {
 	// fuzz_marshal_cred_seed_corpus/cred_1_input_4.bin & cred_2_input_4.bin wrapped in a v4 header + princ
 	f.Add(bytes.Join([][]byte{[]byte("\x05\x04\x00\x00"), mitMarshalV4Princ, mitMarshalV4Cred1}, nil))
 	f.Add(bytes.Join([][]byte{[]byte("\x05\x04\x00\x00"), mitMarshalV4Princ, mitMarshalV4Cred2}, nil))
+	f.Add(mitKinitV4TGTCCache)
 
 	f.Fuzz(func(t *testing.T, data []byte) {
 		_, _ = parseCCache(data)
 	})
+}
+
+// buildTestKerberosTicket constructs a minimal valid RFC 4120 §5.3 DER Ticket.
+func buildTestKerberosTicket(t testing.TB, realm string, sname []string, etype int64, kvno *int64, cipher []byte) []byte {
+	t.Helper()
+	var b cryptobyte.Builder
+	b.AddASN1(asn1.Tag(0x61), func(app *cryptobyte.Builder) { // [APPLICATION 1], constructed
+		app.AddASN1(asn1.SEQUENCE, func(seq *cryptobyte.Builder) {
+			seq.AddASN1(asn1.Tag(0).Constructed().ContextSpecific(), func(c *cryptobyte.Builder) {
+				c.AddASN1Int64(5) // tkt-vno
+			})
+			seq.AddASN1(asn1.Tag(1).Constructed().ContextSpecific(), func(c *cryptobyte.Builder) {
+				c.AddASN1(asn1.GeneralString, func(gs *cryptobyte.Builder) {
+					gs.AddBytes([]byte(realm))
+				})
+			})
+			seq.AddASN1(asn1.Tag(2).Constructed().ContextSpecific(), func(c *cryptobyte.Builder) {
+				c.AddASN1(asn1.SEQUENCE, func(pn *cryptobyte.Builder) {
+					pn.AddASN1(asn1.Tag(0).Constructed().ContextSpecific(), func(nt *cryptobyte.Builder) {
+						nt.AddASN1Int64(2) // KRB5-NT-SRV-INST
+					})
+					pn.AddASN1(asn1.Tag(1).Constructed().ContextSpecific(), func(ns *cryptobyte.Builder) {
+						ns.AddASN1(asn1.SEQUENCE, func(s *cryptobyte.Builder) {
+							for _, comp := range sname {
+								s.AddASN1(asn1.GeneralString, func(gs *cryptobyte.Builder) {
+									gs.AddBytes([]byte(comp))
+								})
+							}
+						})
+					})
+				})
+			})
+			seq.AddASN1(asn1.Tag(3).Constructed().ContextSpecific(), func(c *cryptobyte.Builder) {
+				c.AddASN1(asn1.SEQUENCE, func(ed *cryptobyte.Builder) {
+					ed.AddASN1(asn1.Tag(0).Constructed().ContextSpecific(), func(e *cryptobyte.Builder) {
+						e.AddASN1Int64(etype)
+					})
+					if kvno != nil {
+						ed.AddASN1(asn1.Tag(1).Constructed().ContextSpecific(), func(k *cryptobyte.Builder) {
+							k.AddASN1Int64(*kvno)
+						})
+					}
+					ed.AddASN1(asn1.Tag(2).Constructed().ContextSpecific(), func(cp *cryptobyte.Builder) {
+						cp.AddASN1OctetString(cipher)
+					})
+				})
+			})
+		})
+	})
+	der, err := b.Bytes()
+	if err != nil {
+		t.Fatalf("buildTestKerberosTicket: %v", err)
+	}
+	return der
+}
+
+func TestComputeTicketHash(t *testing.T) {
+	t.Run("optional_kvno_omitted", func(t *testing.T) {
+		cipher := []byte{0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04}
+		der := buildTestKerberosTicket(t, "EXAMPLE.COM", []string{"krbtgt", "EXAMPLE.COM"}, 17, nil, cipher)
+		sum := sha256.Sum256(cipher)
+		want := base64.StdEncoding.EncodeToString(sum[:])
+		if got := computeTicketHash(der); got != want {
+			t.Fatalf("computeTicketHash() = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("invalid_inputs_return_empty", func(t *testing.T) {
+		emptyCipherDER := buildTestKerberosTicket(t, "CONTOSO.LOCAL", []string{"krbtgt", "CONTOSO.LOCAL"}, 18, nil, nil)
+		cases := []struct {
+			name string
+			in   []byte
+		}{
+			{"nil", nil},
+			{"empty", []byte{}},
+			{"synthetic_tkt", []byte("tkt")},
+			{"cacheconf_yes", []byte("yes")},
+			{"truncated_half", mitKinitV4TGTTicketDER[:len(mitKinitV4TGTTicketDER)/2]},
+			{"truncated_last_byte", mitKinitV4TGTTicketDER[:len(mitKinitV4TGTTicketDER)-1]},
+			{"trailing_garbage", append(bytes.Clone(mitKinitV4TGTTicketDER), 0x00)},
+			{"empty_cipher", emptyCipherDER},
+		}
+		for _, tc := range cases {
+			if got := computeTicketHash(tc.in); got != "" {
+				t.Errorf("%s: computeTicketHash() = %q, want empty string", tc.name, got)
+			}
+		}
+	})
+}
+
+func TestEmitFileTicketCacheTicketHash(t *testing.T) {
+	setTestFSGuard(t, false, []mountEntry{{mountPoint: "/", fsType: "ext4"}})
+	tmp := t.TempDir()
+	now := time.Unix(1700000000, 0)
+	tNow := uint32(now.Unix())
+
+	cipherBob := []byte("bob-tgt-no-kvno-cipher-bytes")
+	sumBob := sha256.Sum256(cipherBob)
+	wantBob := base64.StdEncoding.EncodeToString(sumBob[:])
+	tktBob := buildTestKerberosTicket(t, "KRBTEST.COM", []string{"krbtgt", "KRBTEST.COM"}, 17, nil, cipherBob)
+
+	for _, ver := range []uint16{0x0503, 0x0504} {
+		name := "v3"
+		header := []byte("\x05\x03")
+		if ver == 0x0504 {
+			name = "v4"
+			header = []byte("\x05\x04\x00\x00")
+		}
+		t.Run(name, func(t *testing.T) {
+			makeCred := func(client string, ticket []byte) []byte {
+				return buildCCacheCred(ver, testCCacheCredSpec{
+					client:    buildCCachePrinc(1, "KRBTEST.COM", client),
+					server:    buildCCachePrinc(2, "KRBTEST.COM", "krbtgt", "KRBTEST.COM"),
+					enctype:   18,
+					key:       []byte{1, 2, 3, 4},
+					authTime:  tNow,
+					startTime: tNow,
+					endTime:   tNow + 3600,
+					ticket:    ticket,
+				})
+			}
+			raw := bytes.Join([][]byte{
+				header,
+				buildCCachePrinc(1, "KRBTEST.COM", "alice"),
+				makeCred("alice", mitKinitV4TGTTicketDER),
+				makeCred("bob", tktBob),
+				makeCred("carol", []byte("not-der")),
+			}, nil)
+
+			cachePath := filepath.Join(tmp, "krb5cc_"+name)
+			if err := os.WriteFile(cachePath, raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			h := newLocalTestHost(t, tmp)
+			b := opengraph.NewGraphBuilder()
+			if err := emitFileTicketCache(context.Background(), h, b, cachePath, now, false); err != nil {
+				t.Fatalf("emitFileTicketCache(%s): %v", name, err)
+			}
+
+			got := make(map[string]marshaledEdge)
+			for _, e := range unmarshalTestEdges(t, b) {
+				if e.Kind != "GLH_HasTGT" || len(e.End.PropertyMatchers) != 1 {
+					t.Fatalf("unexpected edge: %+v", e)
+				}
+				got[e.End.PropertyMatchers[0].Value] = e
+			}
+			if len(got) != 3 {
+				t.Fatalf("got %d edges, want 3: %+v", len(got), got)
+			}
+			if gotHash := got["ALICE@KRBTEST.COM"].Properties["TicketHash"]; gotHash != mitKinitV4TGTTicketHash {
+				t.Errorf("alice TicketHash = %v, want %q", gotHash, mitKinitV4TGTTicketHash)
+			}
+			if gotHash := got["BOB@KRBTEST.COM"].Properties["TicketHash"]; gotHash != wantBob {
+				t.Errorf("bob TicketHash = %v, want %q", gotHash, wantBob)
+			}
+			if _, present := got["CAROL@KRBTEST.COM"].Properties["TicketHash"]; present {
+				t.Errorf("carol unexpectedly has TicketHash: %+v", got["CAROL@KRBTEST.COM"].Properties)
+			}
+		})
+	}
+}
+
+func FuzzComputeTicketHash(f *testing.F) {
+	withoutKVNO := buildTestKerberosTicket(f, "CONTOSO.LOCAL", []string{"krbtgt", "CONTOSO.LOCAL"}, 17, nil, []byte("cipher-payload"))
+	f.Add(mitKinitV4TGTTicketDER)
+	f.Add(withoutKVNO)
+	f.Add(mitKinitV4TGTTicketDER[:len(mitKinitV4TGTTicketDER)/2])
+	f.Add([]byte("tkt"))
+	f.Add([]byte{})
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		got := computeTicketHash(data)
+		if got == "" {
+			return
+		}
+		if len(got) != 44 {
+			t.Fatalf("unexpected TicketHash length %d: %q", len(got), got)
+		}
+		raw, err := base64.StdEncoding.DecodeString(got)
+		if err != nil || len(raw) != sha256.Size {
+			t.Fatalf("invalid TicketHash base64 %q: err=%v len=%d", got, err, len(raw))
+		}
+	})
+}
+
+// Genuine MIT Kerberos 1.20.1 (krb5kdc + kinit) v4 credential cache (0x0504)
+// issued for alice@MITTEST.LOCAL (krbtgt/MITTEST.LOCAL@MITTEST.LOCAL, etype 18,
+// kvno 1, flags RIA; start=1798019270 end=1798055270 renew=1798105670).
+// Includes two real X-CACHECONF: metadata entries (fast_avail, pa_type) before
+// the TGT. Expected TicketHash was verified independently by extracting the
+// enc-part.cipher OCTET STRING via `openssl asn1parse -inform DER` (offset=88,
+// hl=4, length=342) and executing kdcsvc.dll!KdcHashTicketEncryptedPart.
+const mitKinitV4TGTTicketHash = "Zpbk25XPa/od2vW2wbH+kMQ0yyslxMhw8ONACpOqrqs="
+
+var (
+	mitKinitV4TGTCCache = []byte(
+		"\x05\x04\x00\x0C\x00\x01\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00" +
+			"\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x0D\x4D\x49\x54\x54" +
+			"\x45\x53\x54\x2E\x4C\x4F\x43\x41\x4C\x00\x00\x00\x05\x61\x6C\x69" +
+			"\x63\x65\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x0D\x4D\x49" +
+			"\x54\x54\x45\x53\x54\x2E\x4C\x4F\x43\x41\x4C\x00\x00\x00\x05\x61" +
+			"\x6C\x69\x63\x65\x00\x00\x00\x01\x00\x00\x00\x03\x00\x00\x00\x0C" +
+			"\x58\x2D\x43\x41\x43\x48\x45\x43\x4F\x4E\x46\x3A\x00\x00\x00\x15" +
+			"\x6B\x72\x62\x35\x5F\x63\x63\x61\x63\x68\x65\x5F\x63\x6F\x6E\x66" +
+			"\x5F\x64\x61\x74\x61\x00\x00\x00\x0A\x66\x61\x73\x74\x5F\x61\x76" +
+			"\x61\x69\x6C\x00\x00\x00\x22\x6B\x72\x62\x74\x67\x74\x2F\x4D\x49" +
+			"\x54\x54\x45\x53\x54\x2E\x4C\x4F\x43\x41\x4C\x40\x4D\x49\x54\x54" +
+			"\x45\x53\x54\x2E\x4C\x4F\x43\x41\x4C\x00\x00\x00\x00\x00\x00\x00" +
+			"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" +
+			"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x03" +
+			"\x79\x65\x73\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x01\x00" +
+			"\x00\x00\x0D\x4D\x49\x54\x54\x45\x53\x54\x2E\x4C\x4F\x43\x41\x4C" +
+			"\x00\x00\x00\x05\x61\x6C\x69\x63\x65\x00\x00\x00\x01\x00\x00\x00" +
+			"\x03\x00\x00\x00\x0C\x58\x2D\x43\x41\x43\x48\x45\x43\x4F\x4E\x46" +
+			"\x3A\x00\x00\x00\x15\x6B\x72\x62\x35\x5F\x63\x63\x61\x63\x68\x65" +
+			"\x5F\x63\x6F\x6E\x66\x5F\x64\x61\x74\x61\x00\x00\x00\x07\x70\x61" +
+			"\x5F\x74\x79\x70\x65\x00\x00\x00\x22\x6B\x72\x62\x74\x67\x74\x2F" +
+			"\x4D\x49\x54\x54\x45\x53\x54\x2E\x4C\x4F\x43\x41\x4C\x40\x4D\x49" +
+			"\x54\x54\x45\x53\x54\x2E\x4C\x4F\x43\x41\x4C\x00\x00\x00\x00\x00" +
+			"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" +
+			"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" +
+			"\x00\x01\x32\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x01\x00" +
+			"\x00\x00\x0D\x4D\x49\x54\x54\x45\x53\x54\x2E\x4C\x4F\x43\x41\x4C" +
+			"\x00\x00\x00\x05\x61\x6C\x69\x63\x65\x00\x00\x00\x02\x00\x00\x00" +
+			"\x02\x00\x00\x00\x0D\x4D\x49\x54\x54\x45\x53\x54\x2E\x4C\x4F\x43" +
+			"\x41\x4C\x00\x00\x00\x06\x6B\x72\x62\x74\x67\x74\x00\x00\x00\x0D" +
+			"\x4D\x49\x54\x54\x45\x53\x54\x2E\x4C\x4F\x43\x41\x4C\x00\x12\x00" +
+			"\x00\x00\x20\xC2\x44\xA7\x95\x4E\x9F\x07\xE7\xBA\xC7\xB5\x52\x71" +
+			"\xDD\xA8\xD6\x10\x2D\x08\xA0\xB7\xA1\x9E\xA6\xB6\xC0\x17\xBB\x32" +
+			"\xBD\x91\xB2\x6B\x2B\x98\xC6\x6B\x2B\x98\xC6\x6B\x2C\x25\x66\x6B" +
+			"\x2C\xEA\x46\x00\x00\xE1\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" +
+			"\x00\x00\x01\xB2\x61\x82\x01\xAE\x30\x82\x01\xAA\xA0\x03\x02\x01" +
+			"\x05\xA1\x0F\x1B\x0D\x4D\x49\x54\x54\x45\x53\x54\x2E\x4C\x4F\x43" +
+			"\x41\x4C\xA2\x22\x30\x20\xA0\x03\x02\x01\x02\xA1\x19\x30\x17\x1B" +
+			"\x06\x6B\x72\x62\x74\x67\x74\x1B\x0D\x4D\x49\x54\x54\x45\x53\x54" +
+			"\x2E\x4C\x4F\x43\x41\x4C\xA3\x82\x01\x6C\x30\x82\x01\x68\xA0\x03" +
+			"\x02\x01\x12\xA1\x03\x02\x01\x01\xA2\x82\x01\x5A\x04\x82\x01\x56" +
+			"\xBF\x09\xA0\xCA\xDE\x94\x5B\xE9\x3D\x88\x6F\x60\x0A\x97\x3C\x8F" +
+			"\x30\x90\xD8\x7C\xA8\x2A\x98\x36\x4B\xBD\x22\x78\x23\xC0\x92\x9A" +
+			"\x3A\x10\x18\x11\x0C\x98\x44\xC6\x90\x95\xF0\x6C\xD4\xB6\xA5\xD0" +
+			"\x85\xB0\xFF\x70\xA4\xFD\xB4\x49\x79\x71\x4B\x24\x55\x70\x33\x5F" +
+			"\x46\x08\x24\x26\x41\x63\x55\x5D\xAE\x01\x88\x2E\x11\x8F\xC3\x68" +
+			"\x8F\x20\x47\xA1\x4B\xAB\x9C\x4E\xAF\x7B\x32\x24\xD1\x61\x18\xAA" +
+			"\xFF\x96\x75\x06\xED\xB1\xB1\x0E\xE9\x57\xE4\xEA\xF2\xD0\x7B\xFA" +
+			"\xC8\x7F\x57\x89\x1A\x9E\xCE\xB1\xEC\xC4\x11\xC6\xE6\x2D\xC9\xF5" +
+			"\xDB\x09\x28\x4A\x58\xDE\x1B\x59\x6F\x2C\xE5\x42\x9B\xD9\x19\x98" +
+			"\x0E\x28\xAA\xA1\x3D\xCB\x2B\x5B\x88\x63\x96\x5E\x83\x2D\xCE\x2A" +
+			"\x38\xF5\x72\x46\x2E\x52\xBC\xD4\xA3\x11\xE9\x44\x6F\x76\x67\xE2" +
+			"\xF6\x70\x30\xAD\x63\xF4\x7F\x5C\xB6\xC3\x70\x30\x4B\x89\x4D\x2A" +
+			"\xE0\x22\x1B\xC3\xF4\xF3\x78\x84\xC4\x22\xD2\x62\xD7\xD3\xB6\x38" +
+			"\xDC\x00\xDD\xD7\xF8\xFB\x24\x68\xF1\x55\x5C\x54\xA6\xB9\xD2\x66" +
+			"\x2A\xA0\x1B\x79\xE5\x4D\x9F\x92\xB8\xE0\x29\xDE\x81\x4A\xA5\xE2" +
+			"\xD3\x0B\x88\x9C\xCB\x39\x4D\xC6\x83\x14\xBC\x6E\xD3\x7B\xE1\x37" +
+			"\x62\x66\xA9\xEC\xC7\x3C\x6B\x47\x92\xD3\x70\xB5\xAA\x45\xA6\xB9" +
+			"\xBF\x17\xDD\x85\x87\xA4\xDC\xEE\x57\x41\x7D\xD8\xBD\xAD\x98\xDE" +
+			"\xA9\x22\x70\xE8\x44\x2B\x51\x6E\xF6\x4F\x8F\x6E\xF2\x0F\xEE\x52" +
+			"\x3B\x03\xF6\xF1\x8F\x95\x13\x9A\x4D\xDC\x02\xE3\x90\x3F\xBB\xEE" +
+			"\x18\xEB\x57\xB1\x13\x7A\x49\x3A\x2A\x10\xE7\x81\x44\xB5\xAC\xC3" +
+			"\x5C\x35\xFA\x5F\x2A\x2E\x00\x00\x00\x00",
+	)
+	mitKinitV4TGTTicketDER = mitKinitV4TGTCCache[564 : 564+434]
+)
+
+func TestRealMITKrb5TGTCCacheTicketHash(t *testing.T) {
+	setTestFSGuard(t, false, []mountEntry{{mountPoint: "/", fsType: "ext4"}})
+	tmp := t.TempDir()
+	cachePath := filepath.Join(tmp, "krb5cc_mit_tgt")
+	if err := os.WriteFile(cachePath, mitKinitV4TGTCCache, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	const (
+		startUnix = 1798019270
+		endUnix   = 1798055270
+		renewUnix = 1798105670
+	)
+	now := time.Unix(startUnix+60, 0)
+	h := newLocalTestHost(t, tmp)
+	b := opengraph.NewGraphBuilder()
+	if err := emitFileTicketCache(context.Background(), h, b, cachePath, now, false); err != nil {
+		t.Fatalf("emitFileTicketCache(): %v", err)
+	}
+
+	edges := unmarshalTestEdges(t, b)
+	if len(edges) != 1 {
+		t.Fatalf("got %d edges, want 1: %+v", len(edges), edges)
+	}
+	e := edges[0]
+	if e.Kind != "GLH_HasTGT" || len(e.End.PropertyMatchers) != 1 || e.End.PropertyMatchers[0].Value != "ALICE@MITTEST.LOCAL" {
+		t.Fatalf("unexpected edge: %+v", e)
+	}
+	if gotHash := e.Properties["TicketHash"]; gotHash != mitKinitV4TGTTicketHash {
+		t.Fatalf("TicketHash = %v, want %q", gotHash, mitKinitV4TGTTicketHash)
+	}
+	if gotFile := e.Properties["TicketCacheFile"]; gotFile != cachePath {
+		t.Errorf("TicketCacheFile = %v, want %q", gotFile, cachePath)
+	}
+	if got := e.Properties["StartTime"]; got != time.Unix(startUnix, 0).UTC().Format(time.RFC3339) {
+		t.Errorf("StartTime = %v, want %q", got, time.Unix(startUnix, 0).UTC().Format(time.RFC3339))
+	}
+	if got := e.Properties["EndTime"]; got != time.Unix(endUnix, 0).UTC().Format(time.RFC3339) {
+		t.Errorf("EndTime = %v, want %q", got, time.Unix(endUnix, 0).UTC().Format(time.RFC3339))
+	}
+	if got := e.Properties["RenewTime"]; got != time.Unix(renewUnix, 0).UTC().Format(time.RFC3339) {
+		t.Errorf("RenewTime = %v, want %q", got, time.Unix(renewUnix, 0).UTC().Format(time.RFC3339))
+	}
 }

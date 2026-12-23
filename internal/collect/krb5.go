@@ -2,11 +2,14 @@ package collect
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"strings"
 	"time"
 
 	"golang.org/x/crypto/cryptobyte"
+	"golang.org/x/crypto/cryptobyte/asn1"
 )
 
 const (
@@ -22,8 +25,8 @@ type keytabEntry struct {
 	Realm     string
 }
 
-// ccacheCredential holds the principal and lifetime metadata parsed from
-// one Kerberos credential cache entry.
+// ccacheCredential holds the principal, lifetime metadata, and KDC-compatible
+// TicketHash parsed from one Kerberos credential cache entry.
 type ccacheCredential struct {
 	ClientPrincipal string
 	ClientRealm     string
@@ -31,6 +34,7 @@ type ccacheCredential struct {
 	StartTime       time.Time
 	EndTime         time.Time
 	RenewTill       time.Time
+	TicketHash      string
 }
 
 // loadKeytab reads and parses filePath within the timeout/cancellation boundary of ctx.
@@ -182,7 +186,8 @@ func parseCCacheCred(s *cryptobyte.String, version uint16) (ccacheCredential, er
 			return ccacheCredential{}, errors.New("truncated ccache authdata")
 		}
 	}
-	if !skipUint32Prefixed(s) || !skipUint32Prefixed(s) {
+	var ticket []byte
+	if !readUint32Bytes(s, &ticket) || !skipUint32Prefixed(s) {
 		return ccacheCredential{}, errors.New("truncated ccache ticket")
 	}
 	return ccacheCredential{
@@ -192,7 +197,86 @@ func parseCCacheCred(s *cryptobyte.String, version uint16) (ccacheCredential, er
 		StartTime:       time.Unix(int64(startTime), 0),
 		EndTime:         time.Unix(int64(endTime), 0),
 		RenewTill:       time.Unix(int64(renewTill), 0),
+		TicketHash:      computeTicketHash(ticket),
 	}, nil
+}
+
+// computeTicketHash returns the Windows KDC Event 4768/4769 TicketHash
+// (standard Base64 with padding, no CRLF, of SHA-256 over the raw
+// Ticket.enc-part.cipher bytes) matching kdcsvc.dll!KdcHashTicketEncryptedPart.
+//
+// On older/unpatched Windows DCs where WIL feature
+// Feature_Servicing_ExtendedAuditingForKerberos is disabled,
+// kdcsvc.dll!KdcEncryptTicketEncryptedPart_Old calls CryptBinaryToStringW with
+// CRYPT_STRING_BASE64 (0x1) without CRYPT_STRING_NOCRLF (0x40000000), which
+// appends a trailing "\r\n" (46 chars instead of 44). golinhound intentionally
+// emits only the clean 44-char modern form; SIEM queries against unpatched DCs
+// should trim trailing whitespace.
+//
+// Returns "" if ticketDER is not a valid RFC 4120 DER-encoded Ticket.
+func computeTicketHash(ticketDER []byte) string {
+	cipher, ok := extractTicketCipher(ticketDER)
+	if !ok {
+		return ""
+	}
+	sum := sha256.Sum256(cipher)
+	return base64.StdEncoding.EncodeToString(sum[:])
+}
+
+// extractTicketCipher parses an RFC 4120 §5.3 DER-encoded Ticket:
+//
+//	Ticket ::= [APPLICATION 1] SEQUENCE {
+//	    tkt-vno  [0] INTEGER (5),
+//	    realm    [1] Realm,
+//	    sname    [2] PrincipalName,
+//	    enc-part [3] EncryptedData
+//	}
+//	EncryptedData ::= SEQUENCE {
+//	    etype  [0] Int32,
+//	    kvno   [1] UInt32 OPTIONAL,
+//	    cipher [2] OCTET STRING
+//	}
+//
+// and returns the raw value bytes inside enc-part.cipher (excluding ASN.1 tag
+// and length), which is the buffer passed to KdcHashTicketEncryptedPart.
+func extractTicketCipher(ticketDER []byte) ([]byte, bool) {
+	s := cryptobyte.String(ticketDER)
+	var appBody, tktSeq, encPartCtx, encDataSeq, cipherCtx, cipherOctets cryptobyte.String
+	var discarded cryptobyte.String
+
+	// [APPLICATION 1] constructed (class=0x40, constructed=0x20, number=1).
+	if !s.ReadASN1(&appBody, asn1.Tag(0x61)) || !s.Empty() {
+		return nil, false
+	}
+	if !appBody.ReadASN1(&tktSeq, asn1.SEQUENCE) || !appBody.Empty() {
+		return nil, false
+	}
+	// Skip tkt-vno [0], realm [1], sname [2].
+	if !tktSeq.ReadASN1(&discarded, asn1.Tag(0).Constructed().ContextSpecific()) ||
+		!tktSeq.ReadASN1(&discarded, asn1.Tag(1).Constructed().ContextSpecific()) ||
+		!tktSeq.ReadASN1(&discarded, asn1.Tag(2).Constructed().ContextSpecific()) ||
+		!tktSeq.ReadASN1(&encPartCtx, asn1.Tag(3).Constructed().ContextSpecific()) ||
+		!tktSeq.Empty() {
+		return nil, false
+	}
+	if !encPartCtx.ReadASN1(&encDataSeq, asn1.SEQUENCE) || !encPartCtx.Empty() {
+		return nil, false
+	}
+	// etype [0] (required), kvno [1] (OPTIONAL), cipher [2] (required).
+	if !encDataSeq.ReadASN1(&discarded, asn1.Tag(0).Constructed().ContextSpecific()) {
+		return nil, false
+	}
+	var hasKVNO bool
+	if !encDataSeq.ReadOptionalASN1(&discarded, &hasKVNO, asn1.Tag(1).Constructed().ContextSpecific()) {
+		return nil, false
+	}
+	if !encDataSeq.ReadASN1(&cipherCtx, asn1.Tag(2).Constructed().ContextSpecific()) || !encDataSeq.Empty() {
+		return nil, false
+	}
+	if !cipherCtx.ReadASN1(&cipherOctets, asn1.OCTET_STRING) || !cipherCtx.Empty() || cipherOctets.Empty() {
+		return nil, false
+	}
+	return cipherOctets, true
 }
 
 func readCCachePrincipal(s *cryptobyte.String) (string, string, bool) {
@@ -214,10 +298,19 @@ func readCCachePrincipal(s *cryptobyte.String) (string, string, bool) {
 	return strings.Join(components, "/"), realm, true
 }
 
-func readUint32String(s *cryptobyte.String, out *string) bool {
+func readUint32Bytes(s *cryptobyte.String, out *[]byte) bool {
 	var n uint32
 	var b []byte
 	if !s.ReadUint32(&n) || !s.ReadBytes(&b, int(n)) {
+		return false
+	}
+	*out = b
+	return true
+}
+
+func readUint32String(s *cryptobyte.String, out *string) bool {
+	var b []byte
+	if !readUint32Bytes(s, &b) {
 		return false
 	}
 	*out = string(b)

@@ -253,7 +253,8 @@ func emitCredsTGTs(h *Host, b *opengraph.GraphBuilder, owner *User, cachePath st
 // emitHasTGTEdge emits one HasTGT edge from the SSHUser that owns
 // the ccache to the client principal of creds (resolved via
 // PrincipalToBloodhoundName). Edge properties carry the ticket's
-// StartTime/EndTime/RenewTime in RFC3339.
+// StartTime/EndTime/RenewTime in RFC3339 and, when the ticket DER is
+// parseable, its KDC-compatible TicketHash (Base64(SHA-256(enc-part.cipher))).
 func emitHasTGTEdge(h *Host, b *opengraph.GraphBuilder, owner *User, filePath string, creds ccacheCredential) {
 	name, err := PrincipalToBloodhoundName(creds.ClientPrincipal, creds.ClientRealm)
 	if err != nil {
@@ -264,15 +265,19 @@ func emitHasTGTEdge(h *Host, b *opengraph.GraphBuilder, owner *User, filePath st
 	if !strings.Contains(name, "@") {
 		endKind = "Computer"
 	}
+	props := map[string]any{
+		"TicketCacheFile": filePath,
+		"StartTime":       creds.StartTime.UTC().Format(time.RFC3339),
+		"EndTime":         creds.EndTime.UTC().Format(time.RFC3339),
+		"RenewTime":       creds.RenewTill.UTC().Format(time.RFC3339),
+	}
+	if creds.TicketHash != "" {
+		props["TicketHash"] = creds.TicketHash
+	}
 	b.AddEdge("GLH_HasTGT",
 		opengraph.ByID("GLH_SSHUser", h.ReferenceUser(owner.UID)),
 		opengraph.ByProperty(endKind, opengraph.PropEq("name", name)),
-		map[string]any{
-			"TicketCacheFile": filePath,
-			"StartTime":       creds.StartTime.UTC().Format(time.RFC3339),
-			"EndTime":         creds.EndTime.UTC().Format(time.RFC3339),
-			"RenewTime":       creds.RenewTill.UTC().Format(time.RFC3339),
-		})
+		props)
 }
 
 // findFileTicketCaches returns all on-disk Kerberos ticket caches.
